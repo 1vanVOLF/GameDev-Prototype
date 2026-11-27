@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Дунай: Тропа Ящеров</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#101b18;font-family:Georgia,"Times New Roman",serif;color:#fff}
+  #wrap{position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at center,#294a36,#101b18 75%)}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  .screen{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;background:linear-gradient(180deg,rgba(8,20,15,.30),rgba(5,12,10,.82));}
+  .hidden{display:none!important}
+  h1{font-size:clamp(34px,7vw,76px);line-height:1.02;margin:0 0 12px;color:#ffe29a;text-shadow:0 5px 0 #603b1b,0 10px 25px #000;letter-spacing:1px}
+  .subtitle{font-size:clamp(15px,2.5vw,23px);max-width:650px;color:#e8e0c8;margin:0 0 28px;text-shadow:0 2px 4px #000}
+  button{font:700 20px Georgia,serif;color:#fff;background:linear-gradient(#d58b32,#92501d);border:2px solid #f4d18a;border-radius:14px;padding:13px 36px;box-shadow:0 5px 0 #573016,0 10px 25px #0008;cursor:pointer}
+  button:active{transform:translateY(3px);box-shadow:0 2px 0 #573016}
+  .hint{font:14px Arial,sans-serif;color:#d8ddcf;line-height:1.7;margin-top:22px;max-width:620px}
+  .result{font:18px Arial,sans-serif;line-height:1.8;color:#f4e8c9;margin:10px 0 24px}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="game"></canvas>
+<div id="start" class="screen">
+  <h1>ДУНАЙ:<br>ТРОПА ЯЩЕРОВ</h1>
+  <p class="subtitle">Богатырь отправляется через земли ящеров, чтобы спасти похищенного царя!</p>
+  <button id="play">Играть</button>
+  <div class="hint">← → или A / D — смена полосы<br>↑ / W — прыжок · ↓ / S — подкат · Пробел — пауза<br>1–4 — активировать карту · На телефоне — свайпы</div>
+</div>
+<div id="pause" class="screen hidden">
+  <h1>ПАУЗА</h1><p class="subtitle">Передохни, богатырь.</p><button id="resume">Продолжить</button>
+</div>
+<div id="over" class="screen hidden">
+  <h1>ЗАБЕГ ОКОНЧЕН</h1>
+  <div class="result" id="result"></div>
+  <button id="restart">Ещё раз</button>
+</div>
+</div>
+<script>
+"use strict";
+
+// ============================================================
+// CONFIG — меняйте здесь баланс, перспективу и частоту событий
+// ============================================================
+const CONFIG = {
+  baseSpeed: 23,             // скорость движения мира
+  maxSpeed: 43,              // ограничение скорости
+  speedGrowth: 0.05,         // +5% каждые speedGrowthEvery секунд
+  speedGrowthEvery: 20,
+  spawnEvery: 1.25,          // базовый интервал препятствий
+  coinEvery: 0.78,           // интервал групп монет
+  cardEvery: 5,              // автопоявление карты, секунд
+  effectDuration: 10,        // длительность временных карт
+  zPlayer: 10,               // глубина игрока
+  zFar: 125,                 // дальняя граница видимого мира
+  focalLength: 720,          // фокусное расстояние проекции
+  cameraHeight: 2.55,        // высота камеры над дорогой
+  horizonRatio: 0.37,        // положение горизонта по высоте экрана
+  roadHalfWidth: 2.65,       // половина ширины дороги в мировых единицах
+  laneOffset: 1.55,          // расстояние между полосами
+  playerLerp: 13,            // скорость перемещения между полосами
+  jumpDuration: 0.82,
+  jumpHeight: 2.25,
+  slideDuration: 0.72,
+  collisionZ: 1.7,           // зона столкновения по глубине
+  maxDt: 0.04
+};
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const startScreen = document.getElementById("start");
+const pauseScreen = document.getElementById("pause");
+const overScreen = document.getElementById("over");
+const resultEl = document.getElementById("result");
+
+let W=0,H=0,DPR=1;
+function resize(){
+  DPR=Math.min(window.devicePixelRatio||1,2);
+  W=window.innerWidth; H=window.innerHeight;
+  canvas.width=Math.floor(W*DPR); canvas.height=Math.floor(H*DPR);
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+window.addEventListener("resize",resize); resize();
+
+const LANES=[-1,0,1];
+const CARD_TYPES=["horse","sword","falcon"];
+const CARD_INFO={
+  horse:{name:"Конь",symbol:"♞",color:"#d99a43",desc:"Герой скачет верхом и защищает от одного столкновения"},
+  sword:{name:"Меч",symbol:"⚔",color:"#b9d8ec",desc:"Ящеры дают +5 монет"},
+  falcon:{name:"Сокол",symbol:"🦅",color:"#d7e6ed",desc:"Сокол улетает вперёд и убивает одного ящера"}
+};
+
+let state="start", lastTime=0, game;
+function freshGame(){
+  return {
+    time:0,distance:0,worldZ:0,coins:0,speed:CONFIG.baseSpeed,
+    lane:1,laneVisual:0,jumpT:0,slideT:0,
+    objects:[],particles:[],falcons:[],slots:[null,null,null,null],
+    spawnTimer:.5,coinTimer:.3,cardTimer:CONFIG.cardEvery,
+    scoreTick:0,shake:0,bossTimer:60,
+    active:{horse:0,sword:0},
+    best:Number(localStorage.getItem("dunaiBest")||0)
+  };
+}
+game=freshGame();
+
+function startGame(){
+  game=freshGame(); state="running";
+  startScreen.classList.add("hidden"); overScreen.classList.add("hidden"); pauseScreen.classList.add("hidden");
+}
+function gameOver(){
+  if(state!=="running")return;
+  state="over";
+  const meters=Math.floor(game.distance);
+  game.best=Math.max(game.best,meters);
+  try{localStorage.setItem("dunaiBest",String(game.best));}catch(e){}
+  resultEl.innerHTML=`Дистанция: <b>${meters} м</b><br>Монеты: <b>${game.coins}</b><br>Рекорд: <b>${game.best} м</b>`;
+  overScreen.classList.remove("hidden");
+}
+document.getElementById("play").onclick=startGame;
+document.getElementById("restart").onclick=startGame;
+document.getElementById("resume").onclick=()=>{state="running";pauseScreen.classList.add("hidden");lastTime=performance.now();};
+
+function project(x,y,z){
+  const scale=CONFIG.focalLength/Math.max(1,z);
+  const horizon=H*CONFIG.horizonRatio;
+  return {x:W/2+x*scale,y:horizon+(CONFIG.cameraHeight-y)*scale,scale};
+}
+function laneX(lane){return (lane-1)*CONFIG.laneOffset;}
+function rand(a,b){return a+Math.random()*(b-a);}
+function choice(a){return a[Math.floor(Math.random()*a.length)];}
+function addObject(type,lane,z,extra={}){
+  game.objects.push({type,lane,z,...extra,dead:false});
+}
+
+// ============================================================
+// Управление: клавиатура, свайпы и нажатия по картам
+// ============================================================
+// Геометрия слотов карт в HUD — одна и та же функция используется и при
+// отрисовке, и при обработке клика/тапа, чтобы координаты никогда не разошлись.
+function getSlotLayout(){
+  const slotW=Math.min(74,(W-30)/4-7),slotH=58,gap=7,total=slotW*4+gap*3,startX=(W-total)/2,y=H-slotH-14;
+  return {slotW,slotH,gap,startX,y};
+}
+// По экранным координатам клика/тапа возвращает индекс слота карты (0-3)
+// или null, если клик был мимо.
+function slotIndexAt(px,py){
+  const {slotW,slotH,gap,startX,y}=getSlotLayout();
+  if(py<y||py>y+slotH)return null;
+  for(let i=0;i<4;i++){
+    const x=startX+i*(slotW+gap);
+    if(px>=x&&px<=x+slotW)return i;
+  }
+  return null;
+}
+function moveLane(dir){game.lane=Math.max(0,Math.min(2,game.lane+dir));}
+function jump(){if(game.jumpT<=0&&game.slideT<=0)game.jumpT=0.001;}
+function slide(){if(game.slideT<=0&&game.jumpT<=0)game.slideT=0.001;}
+function activateCard(index){
+  if(state!=="running")return;
+  const card=game.slots[index]; if(!card)return;
+  game.slots[index]=null;
+  if(card.type==="falcon"){
+    // Сокол не убивает мгновенно — запускаем летящую птицу к ближайшему
+    // ящеру; он умирает только когда сокол долетает (см. updateFalcons).
+    const target=game.objects.filter(o=>o.type==="lizard"&&!o.dead&&o.z>CONFIG.zPlayer).sort((a,b)=>a.z-b.z)[0];
+    if(target){
+      const startZ=CONFIG.zPlayer+1;
+      game.falcons.push({fromLane:game.lane,lane:target.lane,fromZ:startZ,toZ:target.z,t:0,dur:Math.min(.6,.18+ (target.z-startZ)/90),targetRef:target});
+    }
+  }else{
+    game.active[card.type]=CONFIG.effectDuration;
+  }
+}
+window.addEventListener("keydown",e=>{
+  // Используем e.code (физическая клавиша на клавиатуре), а не e.key —
+  // e.key зависит от раскладки: на русской раскладке клавиша "A" присылает
+  // "ф", а не "a", из-за чего WASD переставали работать при переключённой
+  // раскладке. e.code всегда возвращает физическое положение клавиши
+  // ("KeyA", "KeyW" и т.д.) независимо от текущего языка ввода.
+  const c=e.code,k=e.key.toLowerCase();
+  if(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(c))e.preventDefault();
+  if(state==="start"){if(c==="Enter"||k==="enter")startGame();return;}
+  if(state==="over"){if(c==="KeyR"||c==="Enter"||k==="enter")startGame();return;}
+  if(c==="Space"){if(state==="running"){state="paused";pauseScreen.classList.remove("hidden");}else if(state==="paused"){state="running";pauseScreen.classList.add("hidden");lastTime=performance.now();}return;}
+  if(state!=="running")return;
+  if(c==="ArrowLeft"||c==="KeyA")moveLane(-1);
+  if(c==="ArrowRight"||c==="KeyD")moveLane(1);
+  if(c==="ArrowUp"||c==="KeyW")jump();
+  if(c==="ArrowDown"||c==="KeyS")slide();
+  if(c==="Digit1"||c==="Numpad1")activateCard(0);
+  if(c==="Digit2"||c==="Numpad2")activateCard(1);
+  if(c==="Digit3"||c==="Numpad3")activateCard(2);
+  if(c==="Digit4"||c==="Numpad4")activateCard(3);
+});
+// Переводит экранные координаты клика/тапа (clientX/clientY) в координаты
+// игровой логики (W×H), учитывая реальный размер и позицию canvas на странице.
+function pointerToGameXY(e){
+  const rect=canvas.getBoundingClientRect();
+  return {x:(e.clientX-rect.left)*(W/rect.width),y:(e.clientY-rect.top)*(H/rect.height)};
+}
+let touchStart=null;
+canvas.addEventListener("pointerdown",e=>{
+  touchStart={x:e.clientX,y:e.clientY};
+  // Тап/клик по слоту карты — активируем карту СРАЗУ на нажатии, не дожидаясь
+  // отпускания, чтобы управление ощущалось отзывчиво (как на обычных кнопках).
+  if(state==="running"){
+    const g=pointerToGameXY(e);
+    const idx=slotIndexAt(g.x,g.y);
+    if(idx!==null){activateCard(idx);touchStart=null;}
+  }
+});
+canvas.addEventListener("pointerup",e=>{
+  if(!touchStart||state!=="running"){touchStart=null;return;}
+  const dx=e.clientX-touchStart.x,dy=e.clientY-touchStart.y;
+  if(Math.max(Math.abs(dx),Math.abs(dy))<24){touchStart=null;return;}
+  if(Math.abs(dx)>Math.abs(dy))moveLane(dx>0?1:-1);
+  else if(dy<0)jump();else slide();
+  touchStart=null;
+});
+
+// ============================================================
+// Спавн препятствий и монет. В одной группе оставляем проход.
+// ============================================================
+function spawnObstacle(){
+  const lane=Math.floor(Math.random()*3);
+  const types=["rock","fence","highFence","pit","branch","lizard"];
+  const type=choice(types);
+  addObject(type,lane,CONFIG.zFar);
+  // Иногда добавляем второе препятствие, но оставляем свободную полосу.
+  if(Math.random()<.20){
+    const other=(lane+1+Math.floor(Math.random()*2))%3;
+    if(Math.random()<.45)addObject(choice(["rock","fence","lizard"]),other,CONFIG.zFar+8);
+  }
+}
+function spawnCoins(){
+  const lane=Math.floor(Math.random()*3);
+  const count=5;
+  for(let i=0;i<count;i++)addObject("coin",lane,CONFIG.zFar+i*3.2);
+}
+function spawnBomb(){
+  const lane=Math.floor(Math.random()*3);
+  addObject("bomb",lane,CONFIG.zFar,{warning:true});
+}
+function spawnCard(){
+  const empty=game.slots.map((v,i)=>v?null:i).filter(v=>v!==null);
+  if(empty.length){
+    const slot=choice(empty);
+    game.slots[slot]={type:choice(CARD_TYPES),obtainedAt:game.time};
+    burst({x:W*(.35+slot*.1),y:H*.75},"#f5d27b");
+  }
+}
+function burst(p,color){
+  if(!p)return;
+  for(let i=0;i<7;i++)game.particles.push({x:p.x,y:p.y,vx:rand(-50,50),vy:rand(-85,-15),life:.55,max:.55,color});
+}
+
+// ============================================================
+// Логика игры, движение мира и удаление объектов позади игрока
+// ============================================================
+function update(dt){
+  game.time+=dt;
+  game.speed=Math.min(CONFIG.maxSpeed,CONFIG.baseSpeed*Math.pow(1+CONFIG.speedGrowth,Math.floor(game.time/CONFIG.speedGrowthEvery)));
+  game.distance+=game.speed*dt*.42;
+  game.laneVisual+=(game.lane-game.laneVisual)*(1-Math.exp(-CONFIG.playerLerp*dt));
+  if(game.jumpT>0)game.jumpT+=dt;
+  if(game.slideT>0)game.slideT+=dt;
+  if(game.jumpT>CONFIG.jumpDuration)game.jumpT=0;
+  if(game.slideT>CONFIG.slideDuration)game.slideT=0;
+  for(const k of Object.keys(game.active))game.active[k]=Math.max(0,game.active[k]-dt);
+
+  game.spawnTimer-=dt;
+  if(game.spawnTimer<=0){spawnObstacle();game.spawnTimer=CONFIG.spawnEvery*rand(.78,1.22)*CONFIG.baseSpeed/game.speed;}
+  game.coinTimer-=dt;
+  if(game.coinTimer<=0){spawnCoins();game.coinTimer=CONFIG.coinEvery*rand(.8,1.2);}
+  game.cardTimer-=dt;
+  if(game.cardTimer<=0){spawnCard();game.cardTimer=CONFIG.cardEvery;}
+  game.bossTimer-=dt;
+  if(game.bossTimer<=0){spawnBomb();game.bossTimer=60;}
+
+  const move=game.speed*dt;
+  game.worldZ+=move;
+  for(const o of game.objects)o.z-=move;
+
+  // Магнит монет и столкновения проверяются только возле игрока.
+  for(const o of game.objects){
+    if(o.dead)continue;
+    const dz=o.z-CONFIG.zPlayer;
+    const laneNear=Math.abs(o.lane-game.laneVisual)<.48;
+    if(o.type==="coin"){
+      // Монета засчитывается ТОЛЬКО если игрок физически бежит по той же
+      // полосе, что и монета (и уже на ней стоит, не в процессе смены полосы).
+      // Раньше монета "магнитилась" к игроку с соседней полосы и засчитывалась
+      // даже когда персонаж по ней не пробегал — это и было багом.
+      const sameLane=o.lane===game.lane&&Math.abs(game.laneVisual-game.lane)<.3;
+      if(sameLane&&dz<=CONFIG.collisionZ&&dz>=-1.5){
+        o.dead=true;game.coins++;burst(project(laneX(o.lane),.15,o.z),"#ffd95c");
+      }
+      continue;
+    }
+    if(dz<=CONFIG.collisionZ&&dz>=-1.5&&laneNear){
+      const jumping=game.jumpT>0&&game.jumpT<CONFIG.jumpDuration*.82;
+      const sliding=game.slideT>0&&game.slideT<CONFIG.slideDuration*.85;
+      let safe=false;
+      if(o.type==="rock"||o.type==="pit")safe=jumping;
+      if(o.type==="fence")safe=jumping||sliding;
+      if(o.type==="highFence"||o.type==="branch")safe=sliding;
+      if(o.type==="lizard"){
+        if(game.active.sword>0){safe=true;game.coins+=5;burst(project(laneX(o.lane),.5,o.z),"#9bdb6a");}
+        else safe=jumping;
+      }
+      if(o.type==="bomb")safe=false;
+      if(safe){o.dead=true;}
+      else if(game.active.horse>0){
+        game.active.horse=0;o.dead=true;
+        burst(project(laneX(o.lane),.5,o.z),"#e9b65b");
+      }else{gameOver();return;}
+    }
+  }
+  // ВАЖНО: всё, что прошло за игрока, удаляется и больше не рисуется.
+  game.objects=game.objects.filter(o=>!o.dead&&o.z>CONFIG.zPlayer-1.5);
+  for(const p of game.particles){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=130*dt;p.life-=dt;}
+  game.particles=game.particles.filter(p=>p.life>0);
+  updateFalcons(dt);
+}
+
+// Летящие соколы: каждый анимированно летит от игрока к своей цели
+// (в мировых координатах полосы/глубины, с учётом того что цель тоже
+// едет к игроку), и наносит удар только по прибытии.
+function updateFalcons(dt){
+  for(const f of game.falcons){
+    f.t=Math.min(1,f.t+dt/f.dur);
+    if(f.t>=1&&!f.hit){
+      f.hit=true;
+      f.fade=0;
+      const target=f.targetRef;
+      if(target&&!target.dead&&target.z>CONFIG.zPlayer-2){
+        target.dead=true;
+        game.coins+=5;
+        burst(project(laneX(target.lane),.5,target.z),"#d7e6ed");
+      }
+    }
+    if(f.hit)f.fade+=dt;
+  }
+  // летящие соколы держатся до попадания; после удара — короткая доля
+  // секунды для вспышки на месте удара, затем удаляются
+  game.falcons=game.falcons.filter(f=>!f.hit||f.fade<0.12);
+}
+
+// ============================================================
+// Рисование фона, перспективной дороги и славянского пейзажа
+// ============================================================
+function polygon(points,fill,stroke=null,lineWidth=1){
+  ctx.beginPath();points.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.closePath();
+  ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=lineWidth;ctx.stroke();}
+}
+// Псевдослучайный, но ДЕТЕРМИНИРОВАННЫЙ рельеф холмов — одно и то же значение
+// для одного и того же x каждый кадр, чтобы линия горизонта не дрожала.
+// (Раньше здесь использовался rand() при каждой отрисовке, из-за чего холмы
+// перерисовывались по-новому 60 раз в секунду — это и давало "дребезг".)
+function hillSeed(x){
+  const n=Math.sin(x*12.9898)*43758.5453;
+  return n-Math.floor(n); // 0..1 стабильно для данного x
+}
+function drawBackground(){
+  const grad=ctx.createLinearGradient(0,0,0,H);
+  grad.addColorStop(0,"#7db5c0");grad.addColorStop(.36,"#c4c98b");grad.addColorStop(1,"#557d3b");
+  ctx.fillStyle=grad;ctx.fillRect(0,0,W,H);
+  const hy=H*CONFIG.horizonRatio;
+  // Дальние холмы — неподвижный, зафиксированный силуэт (не трясётся)
+  ctx.fillStyle="#718c4d";ctx.beginPath();ctx.moveTo(0,hy+28);
+  for(let x=0;x<=W+40;x+=40)ctx.lineTo(x,hy-7+hillSeed(x)*25);
+  ctx.lineTo(W,H);ctx.lineTo(0,H);ctx.fill();
+  // Солнце и лёгкие облака
+  ctx.fillStyle="#f5e4a3";ctx.beginPath();ctx.arc(W*.78,hy*.48,Math.min(W,H)*.045,0,Math.PI*2);ctx.fill();
+  for(let i=0;i<5;i++){
+    const x=((i*237+game.time*8)%(W+180))-90,y=hy*(.2+(i%3)*.13);
+    ctx.fillStyle="rgba(255,255,255,.22)";
+    ctx.beginPath();ctx.ellipse(x,y,35,8,0,0,Math.PI*2);ctx.fill();
+  }
+  // Заборы и деревья по краям, расположенные в перспективе.
+  // Деревья движутся строго на ту же величину, что и объекты на дороге
+  // (game.worldZ), поэтому фон и препятствия всегда синхронны — без рывков.
+  //
+  // Раньше при достижении игрока дерево резко "телепортировалось" обратно
+  // на дальнюю границу (видимый скачок кадра). Вместо этого каждому дереву
+  // присваивается стабильный номер витка k = floor((worldZ + базовое
+  // смещение) / spacing): пока номер витка не меняется, дерево просто плавно
+  // едет к игроку как обычно. В момент смены витка одно дерево уже вышло за
+  // zPlayer (значит стало невидимым и было пропущено проверкой ниже), а новое
+  // с тем же i появляется ровно на дальней границе — переход происходит
+  // естественно, потому что он совпадает с моментом исчезновения, а не
+  // прыжком одного и того же видимого объекта.
+  const treeSpacing=8;
+  const steps=Math.round((CONFIG.zFar-CONFIG.zPlayer)/treeSpacing);
+  const range=steps*treeSpacing; // кратно шагу — ровная, без скачков плотности, решётка деревьев
+  for(let i=0;i<steps+1;i++){
+    const travelled=game.worldZ+i*treeSpacing;
+    const z=CONFIG.zFar-(travelled%range);
+    if(z>CONFIG.zFar)continue;
+    for(const side of [-1,1]){
+      const p=project(side*3.35,0,z),s=p.scale;
+      // Дерево рисуется, пока реально не уедет за пределы видимого канваса
+      // (вниз или широко в сторону) — так оно пропадает естественно, "из виду",
+      // а не обрывается резко на какой-то условной глубине ещё в кадре.
+      if(p.y<hy-5||p.y>H+40||p.x<-60||p.x>W+60)continue;
+      // Небольшая, но СТАБИЛЬНАЯ вариация формы каждого дерева — зависит от
+      // его номера слота i и стороны, не от времени/случайности за кадр,
+      // поэтому форма не дрожит, но деревья не выглядят одинаковыми клонами.
+      const seed=hillSeed(i*3.7+(side>0?0.5:0));
+      const lean=(seed-0.5)*3*s; // лёгкий наклон кроны в сторону
+      const trunkH=(11+seed*3)*s;
+      const crownR=Math.max(2,(8.5+seed*2.5)*s);
+      const crownCx=p.x+lean,crownCy=p.y-trunkH-crownR*0.55;
+      // ствол (сужается к верхушке)
+      ctx.fillStyle="#6b4828";
+      ctx.beginPath();
+      ctx.moveTo(p.x-2.2*s,p.y);
+      ctx.lineTo(p.x-1*s,p.y-trunkH);
+      ctx.lineTo(p.x+1*s,p.y-trunkH);
+      ctx.lineTo(p.x+2.2*s,p.y);
+      ctx.closePath();ctx.fill();
+      // крона из нескольких перекрывающихся долей — даёт объём вместо плоского круга
+      ctx.fillStyle="#2c5429";
+      ctx.beginPath();ctx.arc(crownCx-crownR*0.45,crownCy+crownR*0.25,crownR*0.72,0,Math.PI*2);ctx.fill();
+      ctx.beginPath();ctx.arc(crownCx+crownR*0.5,crownCy+crownR*0.3,crownR*0.68,0,Math.PI*2);ctx.fill();
+      ctx.fillStyle="#3c6b36";
+      ctx.beginPath();ctx.arc(crownCx,crownCy,crownR,0,Math.PI*2);ctx.fill();
+      // светлый блик сверху-слева — имитация солнечного света, даёт объём
+      ctx.fillStyle="rgba(170,205,120,0.55)";
+      ctx.beginPath();ctx.arc(crownCx-crownR*0.3,crownCy-crownR*0.35,crownR*0.42,0,Math.PI*2);ctx.fill();
+      // корни/трава у основания ствола
+      ctx.fillStyle="#2a4a24";
+      ctx.beginPath();ctx.ellipse(p.x,p.y,3.6*s,1.3*s,0,0,Math.PI*2);ctx.fill();
+    }
+  }
+}
+function drawRoad(){
+  const near=CONFIG.zPlayer,far=CONFIG.zFar;
+  const l1=project(-CONFIG.roadHalfWidth,0,near),r1=project(CONFIG.roadHalfWidth,0,near);
+  const l2=project(-CONFIG.roadHalfWidth,0,far),r2=project(CONFIG.roadHalfWidth,0,far);
+  polygon([l2,r2,r1,l1],"#6c6250");
+  // Обочины
+  const edge=project(CONFIG.roadHalfWidth+.25,0,near),edgeFar=project(CONFIG.roadHalfWidth+.25,0,far);
+  const edgeL=project(-CONFIG.roadHalfWidth-.25,0,near),edgeLF=project(-CONFIG.roadHalfWidth-.25,0,far);
+  polygon([r2,edgeFar,edge,r1],"#b5a06a");polygon([edgeLF,l2,l1,edgeL],"#b5a06a");
+  // Полосы дороги
+  for(const x of [-CONFIG.laneOffset/2,CONFIG.laneOffset/2]){
+    for(let z=near;z<far;z+=9){
+      const a=project(x,0,z),b=project(x,0,Math.min(far,z+4));
+      ctx.strokeStyle="rgba(245,229,180,.72)";ctx.lineWidth=Math.max(1,a.scale*.045);
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    }
+  }
+  // Текстура дороги
+  for(let z=near+2;z<far;z+=7){
+    const a=project(-CONFIG.roadHalfWidth,0,z),b=project(CONFIG.roadHalfWidth,0,z);
+    ctx.strokeStyle="rgba(255,255,255,.035)";ctx.lineWidth=Math.max(1,a.scale*.025);
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+  }
+}
+
+// ============================================================
+// Рисование объектов — только впереди игрока, дальние раньше ближних
+// ============================================================
+function drawCoin(o,p){
+  const r=Math.max(2,p.scale*.17);
+  ctx.save();ctx.translate(p.x,p.y-r*1.2);
+  ctx.fillStyle="#e6a92e";ctx.strokeStyle="#fff0a2";ctx.lineWidth=Math.max(1,r*.18);
+  ctx.beginPath();ctx.ellipse(0,0,r*.72,r,Math.sin(game.time*5)*.25,0,Math.PI*2);ctx.fill();ctx.stroke();
+  ctx.fillStyle="#fff0a2";ctx.font=`${Math.max(5,r)}px Georgia`;ctx.textAlign="center";ctx.fillText("✦",0,r*.35);
+  ctx.restore();
+}
+function drawObstacle(o,p){
+  const s=p.scale,base=p.y;
+  if(o.type==="coin"){drawCoin(o,p);return;}
+  if(o.type==="bomb"){
+    ctx.fillStyle="rgba(20,15,10,.35)";ctx.beginPath();ctx.ellipse(p.x,base,Math.max(5,s*.34),Math.max(2,s*.09),0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle="#342b28";ctx.beginPath();ctx.arc(p.x,base-s*.38,Math.max(4,s*.25),0,Math.PI*2);ctx.fill();
+    ctx.fillStyle="#f5c45b";ctx.beginPath();ctx.arc(p.x+s*.08,base-s*.48,Math.max(1,s*.06),0,Math.PI*2);ctx.fill();return;
+  }
+  if(o.type==="pit"){
+    ctx.fillStyle="#211d18";ctx.beginPath();ctx.ellipse(p.x,base,Math.max(8,s*.75),Math.max(3,s*.23),0,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle="#9a8657";ctx.lineWidth=Math.max(1,s*.08);ctx.stroke();return;
+  }
+  if(o.type==="rock"){
+    ctx.fillStyle="#514e46";ctx.beginPath();ctx.moveTo(p.x-s*.45,base);ctx.lineTo(p.x-s*.34,base-s*.55);ctx.lineTo(p.x+s*.05,base-s*.76);ctx.lineTo(p.x+s*.48,base-s*.34);ctx.lineTo(p.x+s*.42,base);ctx.closePath();ctx.fill();
+    ctx.strokeStyle="#8b8778";ctx.lineWidth=Math.max(1,s*.04);ctx.stroke();return;
+  }
+  if(o.type==="lizard"){
+    // Условный мультяшный ящер-пехотинец из простых фигур
+    ctx.fillStyle="#347c3b";ctx.beginPath();ctx.ellipse(p.x,base-s*.55,s*.28,s*.42,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle="#69a84a";ctx.beginPath();ctx.arc(p.x,base-s*.98,s*.23,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle="#f4df75";ctx.beginPath();ctx.arc(p.x-s*.09,base-s*1.02,s*.045,0,Math.PI*2);ctx.arc(p.x+s*.09,base-s*1.02,s*.045,0,Math.PI*2);ctx.fill();
+    ctx.strokeStyle="#286333";ctx.lineWidth=Math.max(2,s*.08);ctx.beginPath();ctx.moveTo(p.x-s*.2,base-s*.25);ctx.lineTo(p.x-s*.42,base);ctx.moveTo(p.x+s*.2,base-s*.25);ctx.lineTo(p.x+s*.42,base);ctx.stroke();
+    ctx.strokeStyle="#347c3b";ctx.lineWidth=Math.max(2,s*.1);ctx.beginPath();ctx.moveTo(p.x+s*.2,base-s*.6);ctx.quadraticCurveTo(p.x+s*.55,base-s*.55,p.x+s*.5,base-s*.2);ctx.stroke();return;
+  }
+  // Деревянные препятствия: низкий/обычный/высокий забор и ветка
+  if(o.type==="branch"){
+    ctx.strokeStyle="#513c23";ctx.lineWidth=Math.max(3,s*.15);ctx.beginPath();ctx.moveTo(p.x-s*.8,base-s*.75);ctx.lineTo(p.x+s*.8,base-s*.75);ctx.stroke();
+    ctx.strokeStyle="#3e762f";ctx.lineWidth=Math.max(2,s*.09);ctx.beginPath();ctx.moveTo(p.x-s*.2,base-s*.72);ctx.quadraticCurveTo(p.x,base-s*.35,p.x+s*.18,base-s*.55);ctx.stroke();return;
+  }
+  const high=o.type==="highFence",height=high?1.05:.58;
+  ctx.fillStyle="#684326";ctx.strokeStyle="#b1814e";ctx.lineWidth=Math.max(1,s*.035);
+  for(const dx of [-.48,.48]){
+    ctx.fillRect(p.x+dx*s-s*.07,base-height*s,s*.14,height*s);
+  }
+  for(const yy of [.25,.72]){
+    if(high||yy===.25){ctx.fillRect(p.x-s*.55,base-yy*height*s-s*.06,s*1.1,s*.12);}
+  }
+}
+
+// ============================================================
+// Игрок и интерфейс
+// ============================================================
+function drawFalcons(){
+  for(const f of game.falcons){
+    // Текущая мировая глубина/полоса сокола — интерполяция по t, с небольшой
+    // дугой по высоте (взлетает и пикирует на цель).
+    const z=f.fromZ+(f.toZ-f.fromZ)*f.t;
+    const lane=f.fromLane+(f.lane-f.fromLane)*Math.min(1,f.t*1.6);
+    const arcHeight=Math.sin(Math.min(1,f.t)*Math.PI)*1.6;
+    const p=project(laneX(lane),arcHeight,z);
+    // Масштаб ограничен сверху: рядом с игроком (малый z) перспектива даёт
+    // очень большой scale — раньше сокол в момент вылета раздувался почти
+    // на весь экран и закрывал обзор. Верхняя граница держит птицу компактной
+    // даже у самой камеры, а нижняя не даёт ей стать совсем незаметной точкой.
+    // Птица рисуется почти постоянного, небольшого экранного размера с лёгкой
+    // зависимостью от глубины (дальше — чуть мельче), а НЕ напрямую от
+    // перспективного p.scale: у самой камеры p.scale огромный и раньше
+    // раздувал сокола почти на весь экран, закрывая обзор игроку.
+    const depthT=Math.max(0,Math.min(1,(z-CONFIG.zPlayer)/(CONFIG.zFar-CONFIG.zPlayer)));
+    const s=1.9-depthT*0.8; // ближе к игроку ~1.9, у горизонта ~1.1 — заметнее, но не закрывает обзор
+    ctx.save();
+    if(f.hit){
+      // вспышка попадания вместо птицы
+      ctx.globalAlpha=Math.max(0,1-f.fade/0.12);
+      ctx.fillStyle="#eaf5fb";
+      ctx.beginPath();ctx.arc(p.x,p.y,10*s,0,Math.PI*2);ctx.fill();
+      ctx.restore();
+      continue;
+    }
+    ctx.translate(p.x,p.y);
+    const dir=f.lane>=f.fromLane?1:-1;
+    ctx.scale(dir,1);
+    const flap=Math.sin(game.time*22)*0.5+0.5; // быстрый взмах крыльев
+    const wingSpan=9*s,wingLift=flap*4.5*s;
+    // тело
+    ctx.fillStyle="#7a5a3a";
+    ctx.beginPath();ctx.ellipse(0,0,4*s,2*s,0,0,Math.PI*2);ctx.fill();
+    // крылья (машут вверх-вниз)
+    ctx.strokeStyle="#5a4428";ctx.lineWidth=Math.max(1,1.6*s);ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(-.7*s,0);ctx.lineTo(-wingSpan,-wingLift);
+    ctx.moveTo(.7*s,0);ctx.lineTo(wingSpan,-wingLift);
+    ctx.stroke();
+    // хвост
+    ctx.fillStyle="#5a4428";
+    ctx.beginPath();ctx.moveTo(-4*s,0);ctx.lineTo(-6.5*s,-1.3*s);ctx.lineTo(-6.5*s,1.3*s);ctx.closePath();ctx.fill();
+    ctx.restore();
+  }
+}
+
+// Рисует скачущую лошадь под персонажем (вызывается из drawPlayer, пока
+// действует карта "Конь"). Ноги лошади анимированы в фазе галопа; корпус
+// персонажа при этом слегка приподнят и покачивается, будто сидит в седле.
+function drawHorse(scale,gallopPhase){
+  const legSwing=Math.sin(gallopPhase);
+  const legSwing2=Math.sin(gallopPhase+Math.PI*.6);
+  const bodyY=2*scale; // корпус лошади чуть ниже уровня "земли" персонажа
+  ctx.save();
+  // задние ноги
+  ctx.strokeStyle="#6b4a2a";ctx.lineWidth=5*scale;ctx.lineCap="round";
+  ctx.beginPath();
+  ctx.moveTo(-16*scale,bodyY);ctx.lineTo((-16+legSwing*7)*scale,bodyY+14*scale+Math.abs(legSwing)*2*scale);
+  ctx.moveTo(-9*scale,bodyY);ctx.lineTo((-9+legSwing2*7)*scale,bodyY+14*scale+Math.abs(legSwing2)*2*scale);
+  ctx.stroke();
+  // передние ноги
+  ctx.beginPath();
+  ctx.moveTo(13*scale,bodyY);ctx.lineTo((13+legSwing2*7)*scale,bodyY+14*scale+Math.abs(legSwing2)*2);
+  ctx.moveTo(20*scale,bodyY);ctx.lineTo((20+legSwing*7)*scale,bodyY+14*scale+Math.abs(legSwing)*2);
+  ctx.stroke();
+  // корпус лошади
+  ctx.fillStyle="#8a5a32";
+  ctx.beginPath();ctx.ellipse(2*scale,bodyY-6*scale,24*scale,12*scale,0,0,Math.PI*2);ctx.fill();
+  // шея и голова (вытянута вперёд по ходу движения)
+  ctx.beginPath();
+  ctx.moveTo(20*scale,bodyY-10*scale);
+  ctx.lineTo(34*scale,bodyY-22*scale);
+  ctx.lineTo(29*scale,bodyY-24*scale);
+  ctx.lineTo(16*scale,bodyY-10*scale);
+  ctx.closePath();ctx.fill();
+  ctx.beginPath();ctx.ellipse(33*scale,bodyY-25*scale,6*scale,4*scale,-.4,0,Math.PI*2);ctx.fill();
+  // грива
+  ctx.fillStyle="#3a2a18";
+  ctx.beginPath();ctx.moveTo(24*scale,bodyY-20*scale);ctx.lineTo(18*scale,bodyY-6*scale);ctx.lineTo(22*scale,bodyY-7*scale);ctx.lineTo(28*scale,bodyY-19*scale);ctx.closePath();ctx.fill();
+  // хвост (развевается)
+  const tailWag=Math.sin(gallopPhase*2)*4*scale;
+  ctx.strokeStyle="#3a2a18";ctx.lineWidth=4*scale;ctx.lineCap="round";
+  ctx.beginPath();ctx.moveTo(-20*scale,bodyY-9*scale);ctx.lineTo(-30*scale+tailWag,bodyY+2*scale);ctx.stroke();
+  // седло
+  ctx.fillStyle="#4a3420";ctx.fillRect(-2*scale,bodyY-14*scale,14*scale,6*scale);
+  ctx.restore();
+}
+
+function drawPlayer(){
+  const jumpProgress=game.jumpT>0?Math.min(1,game.jumpT/CONFIG.jumpDuration):0;
+  const jumpY=game.jumpT>0?Math.sin(jumpProgress*Math.PI)*CONFIG.jumpHeight:0;
+  const slideOn=game.slideT>0;
+  const mounted=game.active.horse>0&&!slideOn; // верхом на коне (кроме подката — спешивается для скольжения)
+  const ground=project(laneX(game.laneVisual),0,CONFIG.zPlayer);
+  const scale=Math.max(.8,Math.min(2.5,H/430));
+  const mountLift=mounted?16*scale:0; // сидя в седле персонаж выше над дорогой
+  const x=ground.x,y=ground.y-jumpY*35*scale-mountLift;
+  // Тень остаётся на дороге при прыжке (у лошади — пошире, под оба силуэта)
+  ctx.fillStyle="rgba(15,18,12,.35)";ctx.beginPath();ctx.ellipse(ground.x,ground.y,mounted?34*scale:22*scale,7*scale,0,0,Math.PI*2);ctx.fill();
+
+  const gallopPhase=game.time*(10+game.speed*0.4);
+  if(mounted){
+    ctx.save();ctx.translate(x,y);
+    drawHorse(scale,gallopPhase);
+    ctx.restore();
+  }
+
+  ctx.save();ctx.translate(x,y);
+  if(slideOn){ctx.translate(0,10*scale);ctx.rotate(-.16);}
+  if(mounted)ctx.translate(2*scale,-14*scale+Math.sin(gallopPhase)*1.5*scale); // лёгкая тряска в седле
+  const bodyH=slideOn?25:48,headY=slideOn?-12:-54;
+
+  // Фаза бега: качание рук/ног, быстрее при большей скорости мира.
+  // В прыжке и подкате амплитуда уменьшается, чтобы не мешать позе.
+  const runPhase=game.time*(7+game.speed*0.35);
+  const inAir=game.jumpT>0;
+  const legSwing=slideOn?0.15:(inAir?0.3:1);
+  const legA=Math.sin(runPhase)*legSwing;
+  const legB=Math.sin(runPhase+Math.PI)*legSwing;
+  const armSwing=slideOn?0.1:(inAir?0.25:1);
+  const armA=Math.sin(runPhase+Math.PI)*armSwing; // руки в противофазе ногам
+  const armB=Math.sin(runPhase)*armSwing;
+
+  if(!slideOn&&!mounted){
+    // Ноги рисуются ДО туловища, чтобы бёдра уходили под плащ/тунику.
+    // В седле ноги персонажа скрыты за корпусом лошади — не рисуем их отдельно.
+    ctx.strokeStyle="#49301e";ctx.lineWidth=7*scale;ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(-6*scale,-2*scale);ctx.lineTo((-6+legA*9)*scale,(10+Math.abs(legA)*3)*scale);
+    ctx.moveTo(6*scale,-2*scale);ctx.lineTo((6+legB*9)*scale,(10+Math.abs(legB)*3)*scale);
+    ctx.stroke();
+  }
+  if(mounted){
+    // Согнутые в седле ноги по бокам лошади — коротким штрихом, не бегущие.
+    ctx.strokeStyle="#49301e";ctx.lineWidth=7*scale;ctx.lineCap="round";
+    ctx.beginPath();
+    ctx.moveTo(-6*scale,-bodyH*.1*scale);ctx.lineTo(-2*scale,10*scale);
+    ctx.moveTo(6*scale,-bodyH*.1*scale);ctx.lineTo(10*scale,9*scale);
+    ctx.stroke();
+  }
+
+  // Плащ
+  ctx.fillStyle="#8e2721";ctx.beginPath();ctx.moveTo(-12*scale,-bodyH*.75*scale);ctx.lineTo(-21*scale,3*scale);ctx.lineTo(17*scale,3*scale);ctx.lineTo(12*scale,-bodyH*.75*scale);ctx.closePath();ctx.fill();
+  // Туловище и пояс
+  ctx.fillStyle="#d7a24f";ctx.fillRect(-11*scale,-bodyH*scale,22*scale,bodyH*.75*scale);
+  ctx.fillStyle="#633c24";ctx.fillRect(-12*scale,-bodyH*.42*scale,24*scale,5*scale);
+  // Голова и шлем
+  ctx.fillStyle="#d99b69";ctx.beginPath();ctx.arc(0,headY*scale,10*scale,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle="#b8a04d";ctx.beginPath();ctx.arc(0,(headY-4)*scale,11*scale,Math.PI,Math.PI*2);ctx.lineTo(11*scale,(headY+1)*scale);ctx.lineTo(-11*scale,(headY+1)*scale);ctx.fill();
+  // Руки качаются в противофазе ногам
+  ctx.strokeStyle="#d99b69";ctx.lineWidth=6*scale;ctx.lineCap="round";
+  ctx.beginPath();
+  ctx.moveTo(-10*scale,-bodyH*.8*scale);ctx.lineTo((-19+armA*8)*scale,(-bodyH*.35+Math.abs(armA)*10)*scale);
+  ctx.moveTo(10*scale,-bodyH*.8*scale);ctx.lineTo((19+armB*8)*scale,(-bodyH*.35+Math.abs(armB)*10)*scale);
+  ctx.stroke();
+
+  if(slideOn){
+    // В подкате ноги вытянуты вперёд одной линией — рисуем поверх позы подката.
+    ctx.strokeStyle="#49301e";ctx.lineWidth=7*scale;ctx.beginPath();ctx.moveTo(-6*scale,0);ctx.lineTo(-10*scale,8*scale);ctx.moveTo(6*scale,0);ctx.lineTo(10*scale,8*scale);ctx.stroke();
+  }
+
+  // --- Визуальные эффекты активных карт поверх персонажа ---
+  const centerY=-bodyH*.45*scale;
+
+  // Меч: вращающееся пунктирное голубое кольцо с искрами
+  if(game.active.sword>0){
+    ctx.save();
+    ctx.translate(0,centerY);
+    ctx.rotate(game.time*2.2);
+    ctx.strokeStyle="rgba(185,216,236,.85)";ctx.lineWidth=2*scale;
+    ctx.setLineDash([5*scale,6*scale]);
+    ctx.beginPath();ctx.arc(0,0,26*scale,0,Math.PI*2);ctx.stroke();
+    ctx.setLineDash([]);
+    // искры по кольцу
+    for(let i=0;i<3;i++){
+      const a=game.time*2.2+i*(Math.PI*2/3);
+      ctx.fillStyle="#eaf5fb";
+      ctx.beginPath();ctx.arc(Math.cos(a)*26*scale,Math.sin(a)*26*scale,2.4*scale,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+function drawHud(){
+  ctx.save();ctx.font=`bold ${Math.max(15,Math.min(22,W*.045))}px Arial`;ctx.textBaseline="top";
+  ctx.fillStyle="rgba(18,28,19,.65)";roundRect(12,12,145,42,10);ctx.fill();
+  ctx.fillStyle="#ffe18a";ctx.fillText("● "+game.coins,25,21);
+  ctx.fillStyle="rgba(18,28,19,.65)";roundRect(W-170,12,158,42,10);ctx.fill();
+  ctx.textAlign="right";ctx.fillStyle="#fff0c1";ctx.fillText(Math.floor(game.distance)+" м",W-25,21);
+  // Слоты карт внизу экрана
+  const {slotW,slotH,startX,y}=getSlotLayout();
+  for(let i=0;i<4;i++){
+    const x=startX+i*(slotW+7),card=game.slots[i];
+    ctx.fillStyle=card? "rgba(37,40,31,.92)":"rgba(50,55,52,.68)";
+    roundRect(x,y,slotW,slotH,9);ctx.fill();
+    ctx.strokeStyle=card?CARD_INFO[card.type].color:"#89918a";ctx.lineWidth=2;ctx.stroke();
+    if(card){
+      const info=CARD_INFO[card.type];ctx.textAlign="center";ctx.fillStyle=info.color;
+      ctx.font=`${Math.min(25,slotW*.38)}px Arial`;ctx.fillText(info.symbol,x+slotW/2,y+27);
+      ctx.font="bold 10px Arial";ctx.fillStyle="#fff";ctx.fillText(info.name,x+slotW/2,y+46);
+      ctx.font="bold 11px Arial";ctx.fillStyle="#ffe6a1";ctx.fillText(String(i+1),x+slotW-9,y+5);
+    }else{
+      ctx.textAlign="center";ctx.font="bold 19px Arial";ctx.fillStyle="#9ba39c";ctx.fillText(String(i+1),x+slotW/2,y+25);
+      ctx.font="9px Arial";ctx.fillText("ПУСТО",x+slotW/2,y+43);
+    }
+  }
+  // Индикаторы активных эффектов — маленькие значки с круговым таймером,
+  // а не голый текст: сразу видно, какой эффект работает и сколько осталось.
+  const activeList=Object.entries(game.active).filter(([,t])=>t>0);
+  if(activeList.length){
+    const badge=34,bgap=8,btotal=activeList.length*badge+(activeList.length-1)*bgap,bx0=(W-btotal)/2,by=58;
+    activeList.forEach(([k,t],i)=>{
+      const info=CARD_INFO[k],cx=bx0+i*(badge+bgap)+badge/2,cy=by+badge/2,r=badge/2;
+      const frac=Math.min(1,t/CONFIG.effectDuration);
+      ctx.save();
+      ctx.fillStyle="rgba(20,22,16,.78)";ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();
+      // фоновое кольцо (пройденное время) + яркая дуга оставшегося времени
+      ctx.strokeStyle="rgba(255,255,255,.18)";ctx.lineWidth=3;ctx.beginPath();ctx.arc(cx,cy,r-2,0,Math.PI*2);ctx.stroke();
+      ctx.strokeStyle=info.color;ctx.lineWidth=3;ctx.lineCap="round";
+      ctx.beginPath();ctx.arc(cx,cy,r-2,-Math.PI/2,-Math.PI/2+frac*Math.PI*2);ctx.stroke();
+      ctx.fillStyle=info.color;ctx.font=`${badge*.5}px Arial`;ctx.textAlign="center";ctx.textBaseline="middle";
+      ctx.fillText(info.symbol,cx,cy+1);
+      ctx.restore();
+    });
+    ctx.textBaseline="top";
+  }
+  ctx.restore();
+}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+}
+function drawParticles(){
+  for(const p of game.particles){ctx.globalAlpha=Math.max(0,p.life/p.max);ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y,3,0,Math.PI*2);ctx.fill();}
+  ctx.globalAlpha=1;
+}
+function render(){
+  ctx.clearRect(0,0,W,H);
+  drawBackground();drawRoad();
+  // Сортировка: сначала дальние объекты, затем ближние.
+  const visible=game.objects.filter(o=>o.z>CONFIG.zPlayer).sort((a,b)=>b.z-a.z);
+  for(const o of visible){const p=project(laneX(o.lane),0,o.z);drawObstacle(o,p);}
+  drawFalcons();
+  drawPlayer();drawParticles();
+  if(state==="running"||state==="paused")drawHud();
+}
+
+// ============================================================
+// Главный цикл requestAnimationFrame с deltaTime
+// ============================================================
+function frame(now){
+  const raw=(now-lastTime)/1000;lastTime=now;
+  const dt=Math.min(Math.max(raw,0),CONFIG.maxDt);
+  if(state==="running")update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+lastTime=performance.now();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
